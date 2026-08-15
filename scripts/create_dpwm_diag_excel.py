@@ -94,40 +94,67 @@ def main():
     ws2 = wb.create_sheet("占空比解码")
 
     ws2["A1"] = "输入占空比 (%)"
-    ws2["B1"] = 56.6
-    ws2["B1"].number_format = "0.0"
+    ws2["B1"] = 76.17
+    ws2["B1"].number_format = "0.00"
     ws2["A1"].font = Font(bold=True)
 
-    ws2["A2"] = "原始值 (13-bit)"
+    ws2["A2"] = "原始值 (13-bit, 仅供参考)"
     ws2["B2"] = "=ROUND(B1/100*2^13,0)"
-    ws2["A3"] = "校验占空比 (%)"
-    ws2["B3"] = "=B2/2^13*100"
-    ws2["B3"].number_format = "0.0000"
 
     ws2["A5"] = "帧类型"
     ws2["B5"] = (
-        '=IF(BITAND(BITRSHIFT($B$2,12),1)=0,"ADC帧",'
-        'IF(BITAND(BITRSHIFT($B$2,11),1)=0,"DIAG0诊断帧","DIAG1诊断帧"))'
+        '=IF(B1<50,"ADC帧",'
+        'IF(B1>=75,"DIAG1诊断帧","DIAG0诊断帧"))'
     )
 
-    ws2["A6"] = "帧类型有效性"
-    ws2["B6"] = (
-        '=IF(B5="ADC帧","有效",'
-        'IF(AND(BITAND(BITRSHIFT($B$2,1),1)=1,BITAND($B$2,1)=0),"有效","无效(固定位不符)"))'
+    # 固定位贡献 (DIAG帧: BIT12=1, BIT1=1固定, BIT0=0固定)
+    ws2["A3"] = "固定位占空比 (%)"
+    ws2["B3"] = (
+        '=IF(B5="ADC帧",0,'
+        '50+100/2^12+IF(B5="DIAG1诊断帧",25,0))'
     )
+    ws2["B3"].number_format = "0.00000"
+    ws2["A4"] = "可变位剩余占空比 (%)"
+    ws2["B4"] = "=B1-B3"
+    ws2["B4"].number_format = "0.00000"
 
     # Bit decode table
     hdr_row = 8
-    bit_headers = ["BITx", "位值", "权重(%)", "DIAG0含义", "DIAG1含义", "故障状态"]
+    bit_headers = ["BITx", "位值", "权重(%)", "DIAG0含义", "DIAG1含义", "故障状态", "可变位剩余(%)"]
     for col, h in enumerate(bit_headers, 1):
         ws2.cell(row=hdr_row, column=col, value=h)
     style_header(ws2, hdr_row, len(bit_headers), fill_color="548235")
 
+    # BIT10 行起做可变位贪心解码 (G列逐级递减剩余占空比)
+    bit10_row = hdr_row + 1 + 2
+    ws2.cell(row=bit10_row, column=7, value="=$B$4")
+
     for idx, (bit, power, adc, d0, d1) in enumerate(BITS):
         r = hdr_row + 1 + idx
         ws2.cell(row=r, column=1, value=f"BIT{bit}")
-        # 位值提取公式
-        ws2.cell(row=r, column=2, value=f"=BITAND(BITRSHIFT($B$2,{bit}),1)")
+        w_formula = f"100/2^{power}"
+        if bit == 1:
+            bit_formula = '=IF($B$5="ADC帧",BITAND(BITRSHIFT($B$2,1),1),1)'
+        elif bit == 0:
+            bit_formula = '=IF($B$5="ADC帧",BITAND($B$2,1),0)'
+        elif bit == 12:
+            bit_formula = '=IF($B$5="ADC帧",BITAND(BITRSHIFT($B$2,12),1),1)'
+        elif bit == 11:
+            bit_formula = (
+                '=IF($B$5="ADC帧",BITAND(BITRSHIFT($B$2,11),1),'
+                'IF($B$5="DIAG1诊断帧",1,0))'
+            )
+        elif 2 <= bit <= 10:
+            if bit < 10:
+                prev_power = 13 - (bit + 1)
+                ws2.cell(row=r, column=7, value=f"=G{r-1}-B{r-1}*100/2^{prev_power}")
+            bit_formula = (
+                f'=IF($B$5="ADC帧",BITAND(BITRSHIFT($B$2,{bit}),1),'
+                f'IF(G{r}>={w_formula},1,0))'
+            )
+        else:
+            bit_formula = f'=BITAND(BITRSHIFT($B$2,{bit}),1)'
+        ws2.cell(row=r, column=2, value=bit_formula)
         ws2.cell(row=r, column=3, value=f"=C{r}*100/2^{power}" if False else f"=B{r}*100/2^{power}")
         ws2.cell(row=r, column=3).number_format = "0.00000"
         ws2.cell(row=r, column=4, value=d0)
@@ -154,11 +181,10 @@ def main():
         row=fault_row + 1,
         column=1,
         value=(
-            f'=IF($B$5="ADC帧","非诊断帧, BIT12=0 为ADC采样数据",'
-            f'IF($B$6="无效(固定位不符)","警告: 测量值与DIAG固定位(BIT1=1,BIT0=0)不符, 结果仅供参考",'
+            f'=IF($B$5="ADC帧","非诊断帧, 占空比<50% 为ADC采样数据",'
             f'TEXTJOIN("、",TRUE,'
             f'IF(B{first_data}:B{last_data}=1,'
-            f'IF($B$5="DIAG0诊断帧",D{first_data}:D{last_data},E{first_data}:E{last_data}),""))))'
+            f'IF($B$5="DIAG0诊断帧",D{first_data}:D{last_data},E{first_data}:E{last_data}),"")))'
         ),
     )
     ws2.merge_cells(
@@ -166,13 +192,15 @@ def main():
     )
     ws2.cell(row=fault_row + 1, column=1).alignment = Alignment(wrap_text=True)
 
-    # 56.6% 分析说明
+    # 解码说明
     note_row = fault_row + 3
-    ws2.cell(row=note_row, column=1, value="56.6% 分析说明:").font = Font(bold=True)
+    ws2.cell(row=note_row, column=1, value="解码规则:").font = Font(bold=True)
     notes = [
-        "56.6% = 50% + 6.25% + 0.20% + 0.10% + 0.05% (BIT12+BIT9+BIT4+BIT3+BIT2)",
-        "BIT12=1 → 诊断帧; BIT11=0 → DIAG0",
-        "若按测量精度匹配最近有效DIAG0帧(含固定位BIT1=1): 56.62%",
+        "DIAG帧固定位: BIT12=1, BIT1=1(0.02441%), BIT0=0 — 必须先计入再分解可变位",
+        "DIAG0固定位合计=50.02441%; DIAG1固定位合计=75.02441%",
+        "76.17%: 固定位75.02441% + 可变位1.14559% → DIAG1",
+        "→ OSM Fault + Deadtime Warning + PWM Integrity Fault + Gate State",
+        "56.6%: 固定位50.02441% + 可变位6.57559% → DIAG0",
         "→ Bipolar Supply Used + No Life Sign + OVLO1 Fault + OTP",
     ]
     for i, note in enumerate(notes):
@@ -197,14 +225,17 @@ def main():
         ("提取BITn", "=BITAND(BITRSHIFT(原始值, n), 1)"),
         ("BITn权重(%)", "=位值 * 100 / 2^(13-n)  即 BIT12用2^1, BIT0用2^13"),
         ("校验占空比", "=原始值 / 2^13 * 100"),
-        ("帧类型判断", "=IF(BIT12=0,\"ADC\", IF(BIT11=0,\"DIAG0\",\"DIAG1\"))"),
+        ("帧类型判断", "=IF(占空比<50,\"ADC\", IF(占空比>=75,\"DIAG1\",\"DIAG0\"))"),
+        ("固定位占空比", "=50 + 100/2^12 + IF(DIAG1,25,0)"),
+        ("可变位剩余", "=占空比 - 固定位占空比"),
+        ("可变位解码", "从BIT10到BIT2贪心: IF(剩余>=该位权重, 1, 0), 并递减剩余"),
+        ("DIAG固定位", "BIT12=1, BIT1=1(固定), BIT0=0(固定) — 必须先扣除"),
         ("故障汇总", "=TEXTJOIN(\"、\",TRUE, IF(位值=1, 对应诊断含义, \"\"))"),
         ("", ""),
-        ("兼容Excel 2013及以下(无BIT函数)", ""),
-        ("提取BITn", "=MOD(INT(原始值/2^n), 2)"),
-        ("", ""),
-        ("56.6% 精确分解", "50%+6.25%+0.20%+0.10%+0.05% = BIT12+BIT9+BIT4+BIT3+BIT2"),
-        ("DIAG0故障", "Bipolar Supply Used, No Life Sign, OVLO1 Fault, OTP"),
+        ("76.17% DIAG1", "固定位75.02441% + 可变1.14559%"),
+        ("76.17% 故障", "OSM Fault, Deadtime Warning, PWM Integrity Fault, Gate State"),
+        ("56.6% DIAG0", "固定位50.02441% + 可变6.57559%"),
+        ("56.6% 故障", "Bipolar Supply Used, No Life Sign, OVLO1 Fault, OTP"),
     ]
     ws3["A1"] = "项目"
     ws3["B1"] = "公式/说明"
